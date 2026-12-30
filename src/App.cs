@@ -35,6 +35,7 @@ namespace WindowsBoost
             if (args.Length > 0 && args[0] == "--selftest") return SelfTest.Run(args[1]);
             if (args.Length > 1 && args[0] == "--icon") { Ui.WriteIcon(args[1]); return 0; }
 
+            if (!args.Contains("--leitura") && SingleInstance.ShowExisting()) return 0;
             if (!Sys.IsAdmin && !args.Contains("--leitura") && Elevate()) return 0;
             var app = new Application();
             app.DispatcherUnhandledException += (s, e) =>
@@ -45,6 +46,7 @@ namespace WindowsBoost
             };
             var ui = new Ui();
             ui.PrepareData();
+            if (Sys.IsAdmin) ui.StartTray(app); // sem permissão a RAM não pode ser limpa, então o app fecha normalmente
             return app.Run(ui.Window);
         }
 
@@ -68,6 +70,8 @@ namespace WindowsBoost
         Action tick;
         HashSet<string> installed;
         TaskCompletionSource<bool> dialog;
+        Tray tray;
+        bool quitting, tipShown;
 
         T Find<T>(string n) where T : class { return (T)Window.FindName(n); }
         Brush B(string key) { return (Brush)Window.FindResource(key); }
@@ -94,7 +98,7 @@ namespace WindowsBoost
             Find<Button>("MaxBtn").Click += (s, e) => Window.WindowState = Window.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
             Find<Button>("CloseBtn").Click += (s, e) => Window.Close();
             Window.StateChanged += (s, e) => Find<Grid>("Root").Margin = new Thickness(Window.WindowState == WindowState.Maximized ? 7 : 0);
-            Window.Closing += (s, e) => { if (busy) { e.Cancel = true; Toast("Espere a tarefa atual terminar antes de fechar."); } };
+            Window.Closing += (s, e) => { if (busy) { e.Cancel = true; Toast("Espere a tarefa atual terminar antes de fechar."); return; } if (tray != null && !quitting) { e.Cancel = true; Window.Hide(); if (!tipShown) { tipShown = true; tray.Tip("Continuo aqui, ao lado do relógio. Clique no ícone para otimizar a RAM ou sair."); } } };
             Find<Button>("AdminBtn").Click += (s, e) => { if (Program.Elevate()) Window.Close(); };
             Find<Border>("AdminBox").Visibility = Sys.IsAdmin ? Visibility.Collapsed : Visibility.Visible;
 
@@ -104,7 +108,7 @@ namespace WindowsBoost
             toastTimer.Tick += (s, e) => { toastTimer.Stop(); Find<Border>("Toast").Visibility = Visibility.Collapsed; };
 
             var meter = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
-            meter.Tick += (s, e) => { if (tick != null) tick(); };
+            meter.Tick += (s, e) => { if (tick != null && Window.IsVisible) tick(); };
             Window.Loaded += async (s, e) => { meter.Start(); await Refresh(); };
             Sys.Cpu();
             Go("Início");
@@ -127,6 +131,35 @@ namespace WindowsBoost
             }
             backup = new Backup(IOPath.Combine(Sys.DataDir, "originais.json"));
             games = GameList.Load();
+        }
+
+        // ---------- Ícone ao lado do relógio ----------
+        public void StartTray(Application app)
+        {
+            tray = new Tray(TrayRam, OpenWindow, Quit);
+            tray.Show();
+            app.SessionEnding += (s, e) => quitting = true; // não segura o desligamento do PC
+            app.Exit += (s, e) => tray.Dispose();
+            SingleInstance.Listen(() => Window.Dispatcher.BeginInvoke(new Action(OpenWindow)));
+        }
+
+        void OpenWindow()
+        {
+            Window.Show();
+            if (Window.WindowState == WindowState.Minimized) Window.WindowState = WindowState.Normal;
+            Window.Activate();
+        }
+
+        void Quit()
+        {
+            if (busy) { OpenWindow(); Toast("Espere a tarefa atual terminar antes de sair."); return; }
+            quitting = true; Window.Close();
+        }
+
+        async void TrayRam()
+        {
+            if (busy) { tray.Tip("Espere a tarefa atual terminar."); return; }
+            tray.Tip(await FreeRamNow());
         }
 
         // ---------- Navegação ----------
@@ -418,7 +451,7 @@ namespace WindowsBoost
 
             var quick = new StackPanel();
             quick.Children.Add(Row("Ponto de restauração", "Uma cópia das configurações do Windows, para voltar atrás se precisar.", Btn("Criar ponto", RestorePoint), true));
-            quick.Children.Add(Row("Memória RAM", "Esvazia o cache. Ajuda se um jogo acabou de travar por falta de memória.", Btn("Liberar memória", FreeRam), false));
+            quick.Children.Add(Row("Memória RAM", "Esvazia o cache. Ajuda se um jogo acabou de travar por falta de memória.", Btn("Otimizar RAM", FreeRam), false));
             p.Children.Add(At(Panel(quick, 0), 0, 16, 0, 0));
             return p;
         }
@@ -446,12 +479,15 @@ namespace WindowsBoost
             await Work("Criando o ponto de restauração. Pode levar um minuto...", MakeRestorePoint, () => "Ponto de restauração criado.");
         }
 
-        async void FreeRam()
+        async void FreeRam() { if (!NeedAdmin()) await FreeRamNow(); }
+
+        async Task<string> FreeRamNow()
         {
-            if (NeedAdmin()) return;
             double before, after = 0, total; Sys.Memory(out before, out total);
-            await Work("Liberando memória...", () => { Sys.FreeMemory(); double t; Sys.Memory(out after, out t); },
-                () => before - after > .05 ? "Memória em uso: de " + before.ToString("0.0") + " para " + after.ToString("0.0") + " GB." : "Cache esvaziado. A memória em uso já estava no mínimo.");
+            string done = null;
+            await Work("Otimizando a RAM...", () => { Sys.FreeMemory(); double t; Sys.Memory(out after, out t); },
+                () => done = before - after > .05 ? "RAM em uso: de " + before.ToString("0.0") + " para " + after.ToString("0.0") + " GB." : "Cache esvaziado. A RAM em uso já estava no mínimo.");
+            return done ?? "Não deu certo otimizar a RAM. Abra o app e tente de novo.";
         }
 
         string gameQuery = "";
@@ -755,6 +791,15 @@ namespace WindowsBoost
                     File.WriteAllBytes(IOPath.Combine(dir, (n++).ToString("00") + "-" + name + ".png"), Png(b));
                 };
                 while (!stateReady) await Task.Delay(200);
+                if (only == "bandeja")
+                {
+                    using (var t = new Tray(() => { }, () => { }, () => { }))
+                    {
+                        t.Menu.Show(-3000, 0); await Task.Delay(300);
+                        using (var bmp = new System.Drawing.Bitmap(t.Menu.Width, t.Menu.Height)) { t.Menu.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, bmp.Width, bmp.Height)); bmp.Save(IOPath.Combine(dir, "bandeja.png")); }
+                    }
+                    Window.Close(); return;
+                }
                 if (only != null) { Go(only); await Task.Delay(1700); snap(only); gameQuery = "dea"; Show(only); await Task.Delay(300); snap(only + "-busca"); Window.Close(); return; }
                 foreach (string name in pages.Keys.ToList()) { Go(name); await Task.Delay(name == "Aplicativos" || name == "Limpeza" ? 9000 : 1700); snap(name); }
                 Find<ScrollViewer>("Scroll").ScrollToTop(); Go("Scripts com risco");
